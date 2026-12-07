@@ -1,0 +1,3 @@
+# PyTorch with CUDA (FSDP2 requires torch >= 2.4).
+# CPU-only hosts can use: pip install --index-url https://download.pytorch.org/whl/cpu torch
+torch>=2.5
