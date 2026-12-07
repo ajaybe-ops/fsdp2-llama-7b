@@ -18,16 +18,17 @@ $ torchrun --nproc_per_node=4 fsdp_train.py --dry-run
 [model] params=6.607B (tied embeddings=True)
 [fsdp2] sharded_params=290/290 local/global numel=0.2500 (1/4=0.2500)
 [optim] CPU offload is ON -> fused=True AdamW cannot run on host-resident shards; using foreach AdamW. Optimizer state is still FSDP2-sharded (1/world_size per rank).
-step=0001 loss=10.37 grad_norm=<n> tok/s=<n> peak_mem=<n.nn>
-step=0002 loss=10.37 grad_norm=<n> tok/s=<n> peak_mem=<n.nn>
+step=0001 loss=<10.37> grad_norm=<n> tok/s=<n> peak_mem=<n.nn>
+step=0002 loss=<10.37> grad_norm=<n> tok/s=<n> peak_mem=<n.nn>
 ...
-[done] steps=5 last_loss=10.37 last_grad_norm=<n> last_tok/s=<n> peak_mem_max_across_ranks=<n.nn>GB vram_gate=18GB skipped_fp16_steps=0
+[done] steps=5 last_loss=<10.37> last_grad_norm=<n> last_tok/s=<n> peak_mem_max_across_ranks=<n.nn>GB vram_gate=18GB skipped_fp16_steps=0
 ```
 
-Only the deterministic lines are exact: **6.607B** parameters, **290/290**
-sharded tensors, **0.2500** local ratio (= 1/4), and `loss ≈ ln(32000) = 10.373`
-for an untrained model. Everything in angle brackets depends on the hardware —
-that is precisely what `--dry-run` is there to measure.
+Deterministic and checkable by eye: **6.607B** parameters, **290/290** sharded
+tensors (9 per block × 32 + the tied embedding + the final norm), **0.2500**
+local ratio (= 1/4), and a first loss of ≈ `ln(32000) = 10.3735` because an
+untrained model predicts the uniform distribution. Everything else depends on
+the hardware — that is precisely what `--dry-run` is there to measure.
 
 ---
 
