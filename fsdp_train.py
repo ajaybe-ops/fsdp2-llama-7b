@@ -654,9 +654,18 @@ def verify_optimizer_sharding(
 def verify_distinct_batches(
     input_ids: torch.Tensor, rank: int, world_size: int
 ) -> None:
-    """Invariant C: every rank must see a different batch within a step."""
-    gathered: List[Optional[int]] = [None] * world_size
-    dist.all_gather_object(gathered, int(input_ids[0, 0].item()))
+    """Invariant C: every rank must see a different batch within a step.
+
+    Uses ``dist.all_gather`` on a tensor rather than ``all_gather_object``:
+    the object variant pickles through numpy, which torch itself does not
+    require, and this must not add a hidden dependency to the training path.
+    """
+    local = torch.tensor(
+        [int(input_ids[0, 0].item())], dtype=torch.int64, device=input_ids.device
+    )
+    gathered_tensors = [torch.zeros_like(local) for _ in range(world_size)]
+    dist.all_gather(gathered_tensors, local)
+    gathered = [int(t.item()) for t in gathered_tensors]
     if len(set(gathered)) != world_size:
         raise RuntimeError(
             f"[verify-sharding] ranks received duplicated input tokens: {gathered}"

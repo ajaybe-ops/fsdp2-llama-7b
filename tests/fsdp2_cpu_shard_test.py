@@ -147,10 +147,14 @@ def main() -> int:
             )
 
         # ---- 5. ranks agree, and the model actually learns ----------------
-        gathered = [None] * world
-        dist.all_gather_object(gathered, losses[-1])
-        if max(gathered) - min(gathered) > 1e-5:
-            _fail(f"ranks disagree on the loss: {gathered}")
+        # Plain tensor reductions: all_gather_object() pickles through numpy,
+        # which torch does not require, so keep this dependency-free.
+        lo = torch.tensor([losses[-1]], dtype=torch.float64)
+        hi = lo.clone()
+        dist.all_reduce(lo, op=dist.ReduceOp.MIN)
+        dist.all_reduce(hi, op=dist.ReduceOp.MAX)
+        if float(hi - lo) > 1e-5:
+            _fail(f"ranks disagree on the loss: min={float(lo):.6f} max={float(hi):.6f}")
 
         count = torch.tensor([n_params], dtype=torch.int64)
         dist.all_reduce(count, op=dist.ReduceOp.MAX)
