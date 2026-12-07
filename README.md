@@ -100,7 +100,7 @@ counting task (`next = (current + 1) mod 64`), in ~3 s on a CI CPU runner:
 |---|---|
 | Loss | **4.1973 → 0.0163** (uniform baseline `ln 64 = 4.1589`) |
 | Params / step | 746,624 · 60 steps · batch 8×64 · lr 3e-3 cosine |
-| Throughput | ~10.5k tok/s on 2 CPU cores |
+| Throughput | ~11k tok/s on a 2-core CI runner |
 | Artifacts | `assets/tiny_demo.json`, `assets/loss_curve.svg` |
 
 This is not a 6.6B curve — it is proof that the code path trains, with every
