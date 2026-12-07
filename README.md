@@ -1,5 +1,7 @@
 # fsdp2-llama-7b
 
+[![ci](https://github.com/ajaybe-ops/fsdp2-llama-7b/actions/workflows/ci.yml/badge.svg)](https://github.com/ajaybe-ops/fsdp2-llama-7b/actions/workflows/ci.yml)
+
 Train a **~6.6B parameter Llama-style decoder** with **FSDP2** (composable
 `torch.distributed.fsdp.fully_shard`, i.e. ZeRO-3) on **4 GPUs**, with
 activation checkpointing, bf16 mixed precision and pinned CPU offload.
