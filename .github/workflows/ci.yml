@@ -6,30 +6,110 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONUNBUFFERED: "1"
+
 jobs:
-  self-test:
-    name: CPU self-test (model / loss / backward)
+  # ------------------------------------------------------------------------
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: pip install ruff
+      - run: ruff check --output-format=github .
+
+  # ------------------------------------------------------------------------
+  cpu-tests:
+    name: CPU tests (model, loss, CLI, self-test)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
 
-      - uses: actions/setup-python@v5
+      - name: Install PyTorch (CPU) + test deps
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy pytest
+
+      - name: Byte-compile
+        run: python -m py_compile fsdp_train.py scripts/tiny_demo.py
+
+      - name: CLI contract
+        run: python fsdp_train.py --help
+
+      - name: Refuses to train without CUDA
+        run: |
+          if python fsdp_train.py --dry-run; then
+            echo "::error::expected a non-zero exit on a CPU-only host"
+            exit 1
+          fi
+
+      - name: Unit tests
+        run: python -m pytest -q
+
+      - name: Model self-test
+        run: python fsdp_train.py --self-test
+
+  # ------------------------------------------------------------------------
+  fsdp2-sharding:
+    name: FSDP2 sharding (2 ranks, CPU/gloo)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
 
       - name: Install PyTorch (CPU)
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: fully_shard on 2 gloo ranks
+        run: >-
+          torchrun --standalone --nproc_per_node=2
+          tests/fsdp2_cpu_shard_test.py
+
+  # ------------------------------------------------------------------------
+  demo:
+    name: training curve (tiny CPU run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install PyTorch (CPU) + plotting
         run: |
-          python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy
+          pip install numpy matplotlib
 
-      - name: Byte-compile
-        run: python -m py_compile fsdp_train.py
+      - name: Train the tiny model and render the curve
+        run: python scripts/tiny_demo.py
 
-      - name: CLI contract
-        run: python fsdp_train.py --help
-
-      - name: Model self-test
-        run: python fsdp_train.py --self-test
+      - name: Upload the curve
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-demo-assets
+          path: assets/
+          if-no-files-found: error

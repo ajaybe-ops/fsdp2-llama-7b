@@ -50,6 +50,7 @@ to the legacy `FullyShardedDataParallel` wrapper in the clearly marked
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import math
@@ -88,7 +89,13 @@ DEFAULT_SEED = 1234
 LOG_EVERY = 10
 DRY_RUN_STEPS = 5
 VRAM_BUDGET_GB = 18.0
-MIN_VRAM_GB_WARN = 40.0
+# The GPU-resident configuration legitimately needs ~30 GB for the fp32 master
+# weights + grads + AdamW moments alone, so it gets its own gate instead of
+# being guaranteed to fail the offload gate.
+NO_OFFLOAD_VRAM_BUDGET_GB = 34.0
+# Below this the analytical budget (see docs/DESIGN.md) has no headroom left,
+# so we warn.  24 GB cards are fine for the offload path; 40 GB is not a floor.
+MIN_VRAM_GB_WARN = 24.0
 
 
 def _torch_version_tuple() -> Tuple[int, int]:
@@ -105,6 +112,7 @@ TORCH_GE_2_4 = TORCH_VER >= (2, 4)
 FSDP2_AVAILABLE = False
 fully_shard = None          # type: ignore[assignment]
 MixedPrecisionPolicy = None  # type: ignore[assignment]
+_FSDP2_IMPORT_ERROR: Optional[BaseException] = None
 try:  # torch >= 2.5 exposes the public namespace
     if TORCH_VER >= (2, 5):
         from torch.distributed.fsdp import (  # type: ignore[no-redef]
@@ -128,7 +136,7 @@ LEGACY_FSDP1 = (not FSDP2_AVAILABLE) or (not TORCH_GE_2_4)
 
 if LEGACY_FSDP1:  # pragma: no cover - torch < 2.4 path
     # ============================ LEGACY FSDP1 FALLBACK =====================
-    from torch.distributed.fsdp import (  # noqa: F401
+    from torch.distributed.fsdp import (  # noqa: F401,I001
         CPUOffload,
         FullStateDictConfig,
         FullyShardedDataParallel as LegacyFSDP,
@@ -138,6 +146,13 @@ if LEGACY_FSDP1:  # pragma: no cover - torch < 2.4 path
     )
     from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
     # =======================================================================
+    warnings.warn(
+        f"FSDP2 (fully_shard) is unavailable on this build "
+        f"({_FSDP2_IMPORT_ERROR or 'torch < 2.4'}); falling back to the legacy "
+        f"FSDP1 wrapper with FULL_SHARD (same ZeRO-3 semantics).",
+        RuntimeWarning,
+        stacklevel=2,
+    )
 
 
 def _get_offload_policy(enabled: bool) -> Any:
@@ -158,7 +173,7 @@ def _get_offload_policy(enabled: bool) -> Any:
         warnings.warn(
             "CPUOffloadPolicy is not available in this torch build; "
             "running without CPU offload.",
-            RuntimeWarning,
+            RuntimeWarning, stacklevel=2,
         )
         return None
 
@@ -170,7 +185,7 @@ def _get_offload_policy(enabled: bool) -> Any:
         warnings.warn(
             "CPUOffloadPolicy(pin_memory=True) unsupported on this torch "
             "build; using unpinned CPU offload.",
-            RuntimeWarning,
+            RuntimeWarning, stacklevel=2,
         )
         return CPUOffloadPolicy()
 
@@ -178,13 +193,13 @@ def _get_offload_policy(enabled: bool) -> Any:
 def _build_mp_policy(mp_dtype: torch.dtype) -> Any:
     """bf16 compute on bf16/fp32 master weights kept outside the compute dtype."""
     reduce_dtype = torch.float32 if mp_dtype == torch.float16 else mp_dtype
-    wanted: Dict[str, Any] = dict(
-        param_dtype=mp_dtype,
-        reduce_dtype=reduce_dtype,
-        output_dtype=None,
-        cast_forward_inputs=True,
-        cast_root_forward_inputs=True,
-    )
+    wanted: Dict[str, Any] = {
+        "param_dtype": mp_dtype,
+        "reduce_dtype": reduce_dtype,
+        "output_dtype": None,
+        "cast_forward_inputs": True,
+        "cast_root_forward_inputs": True,
+    }
     # Filter by the fields this torch version actually has.
     available = {f.name for f in dataclasses.fields(MixedPrecisionPolicy)}
     kwargs = {k: v for k, v in wanted.items() if k in available}
@@ -390,11 +405,11 @@ class LlamaForCausalLM(nn.Module):
         # We deliberately do NOT wrap `embed` or `lm_head` separately: they
         # share one parameter and must live in the same (root) shard group.
         if fsdp_cfg is not None and fsdp_cfg.mesh is not None:
-            shard_kwargs: Dict[str, Any] = dict(
-                mesh=fsdp_cfg.mesh,
-                reshard_after_forward=fsdp_cfg.reshard_after_forward,  # FULL_SHARD
-                mp_policy=fsdp_cfg.mp_policy,
-            )
+            shard_kwargs: Dict[str, Any] = {
+                "mesh": fsdp_cfg.mesh,
+                "reshard_after_forward": fsdp_cfg.reshard_after_forward,  # FULL_SHARD
+                "mp_policy": fsdp_cfg.mp_policy,
+            }
             if fsdp_cfg.offload_policy is not None:
                 shard_kwargs["offload_policy"] = fsdp_cfg.offload_policy
             # Bottom-up: one shard group per block, then the root group
@@ -530,7 +545,9 @@ class SyntheticTokenStream(IterableDataset):
 
     def __iter__(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor]]:
         # Deterministic, rank-local stream (no DataLoader workers needed).
-        torch.manual_seed(self.seed + self.rank)
+        # We deliberately do NOT reseed the *global* RNG here: a dataset must
+        # not mutate process-wide RNG state, and the dedicated generator below
+        # already makes (rank, step) -> tokens a pure function.
         generator = torch.Generator(device="cpu")
         generator.manual_seed(self.seed * 1_000_003 + self.rank)
 
@@ -671,19 +688,19 @@ def verify_grad_resharding(model: nn.Module, rank: int) -> None:
         f"unsharded_grads={n_unsharded_grads}",
         flush=True,
     )
-    if n_none == 0:
-        # FSDP2 materialises .grad on every shard, so this is not a hard error;
-        # shard sizes below still prove that resharding/freeing happened.
-        warnings.warn(
-            "no parameter reported grad=None after backward; FSDP2 keeps a "
-            "sharded .grad on every rank, so resharding is verified via the "
-            "DTensor shard sizes instead (see verify_optimizer_sharding).",
-            RuntimeWarning,
+    if n_none == 0 and not LEGACY_FSDP1:
+        # Expected on FSDP2: every shard keeps a DTensor .grad, so "grad is
+        # None" is not the resharding signal -- the shard *sizes* are (checked
+        # by verify_optimizer_sharding).  This is normal, not a warning.
+        print(
+            f"[verify-sharding][rank {rank}] every parameter holds a sharded "
+            f"DTensor grad (expected for FSDP2; shard size is the real proof)",
+            flush=True,
         )
     if n_unsharded_grads > 0 and not LEGACY_FSDP1:
         warnings.warn(
             f"{n_unsharded_grads} parameter gradients are NOT DTensor shards.",
-            RuntimeWarning,
+            RuntimeWarning, stacklevel=2,
         )
 
 
@@ -703,7 +720,7 @@ def clip_gradients(model: nn.Module, max_norm: float = 1.0) -> float:
         except Exception as exc:  # pragma: no cover - API drift guard
             warnings.warn(
                 f"FSDP2 clip_grad_norm_ failed ({exc!r}); falling back.",
-                RuntimeWarning,
+                RuntimeWarning, stacklevel=2,
             )
 
     params = [p for p in model.parameters() if p.grad is not None]
@@ -725,8 +742,11 @@ def clip_gradients(model: nn.Module, max_norm: float = 1.0) -> float:
         locals_to_scale.append(local_grad)
     if dist.is_initialized():
         # NCCL needs the reduction buffer on the GPU even when the shards are
-        # CPU-offloaded.
-        reduce_device = torch.device("cuda", torch.cuda.current_device())
+        # CPU-offloaded; gloo (CPU tests) must stay on the CPU.
+        if torch.cuda.is_available():
+            reduce_device = torch.device("cuda", torch.cuda.current_device())
+        else:
+            reduce_device = local_sq.device
         reduce_buf = local_sq.to(reduce_device)
         dist.all_reduce(reduce_buf, op=dist.ReduceOp.SUM)
         total_norm = float(reduce_buf.sqrt().item())
@@ -763,35 +783,39 @@ def _unscale_local_shards(
 # 5.  Optimizer
 # ---------------------------------------------------------------------------
 def build_optimizer(
-    params: Sequence[nn.Parameter], lr: float, cpu_offload: bool
+    params: Sequence[nn.Parameter],
+    lr: float,
+    cpu_offload: bool,
+    verbose: bool = True,
 ) -> torch.optim.Optimizer:
     """AdamW(lr=1e-4, betas=(0.9, 0.95), wd=0.1).
 
     ``fused=True`` is a CUDA-only kernel and requires the parameters to be on
     the GPU at step() time.  With CPU offload the master weights legitimately
-    live in host memory, so we use the (still state-sharded) foreach path and
-    warn instead of crashing.
+    live in host memory, so we use the (still state-sharded) foreach path.
+    That is a documented trade-off of the default configuration, not a fault,
+    so it is reported as information rather than a warning.
     """
-    kwargs: Dict[str, Any] = dict(
-        lr=lr,
-        betas=(0.9, 0.95),
-        weight_decay=0.1,
-        eps=1e-8,
-    )
+    kwargs: Dict[str, Any] = {
+        "lr": lr,
+        "betas": (0.9, 0.95),
+        "weight_decay": 0.1,
+        "eps": 1e-8,
+    }
     if not cpu_offload:
         try:
             return torch.optim.AdamW(params, fused=True, **kwargs)
         except (RuntimeError, TypeError, ValueError) as exc:
             warnings.warn(
                 f"fused AdamW unavailable ({exc!r}); using default AdamW.",
-                RuntimeWarning,
+                RuntimeWarning, stacklevel=2,
             )
-    else:
-        warnings.warn(
-            "CPU offload is ON: parameters live on the host at optimizer-step "
-            "time, so fused=True AdamW cannot run. Using foreach AdamW on the "
-            "CPU-resident shards (optimizer state is still FSDP2-sharded).",
-            RuntimeWarning,
+    elif verbose:
+        print(
+            "[optim] CPU offload is ON -> fused=True AdamW cannot run on "
+            "host-resident shards; using foreach AdamW. Optimizer state is "
+            "still FSDP2-sharded (1/world_size per rank).",
+            flush=True,
         )
     return torch.optim.AdamW(params, **kwargs)
 
@@ -864,24 +888,25 @@ def startup_checks(local_rank: int, world_size: int) -> torch.dtype:
             f"[rank {local_rank}] GPU {props.name} reports only {vram_gb:.1f} GB "
             f"VRAM (< {MIN_VRAM_GB_WARN:.0f} GB budget target); continuing, but "
             f"expect OOM.",
-            RuntimeWarning,
+            RuntimeWarning, stacklevel=2,
         )
 
     capability = torch.cuda.get_device_capability(local_rank)
     bf16_ok = torch.cuda.is_bf16_supported()
     if capability[0] >= 8:
         # Ampere+ must support bf16; this is the mandatory fast path.
-        assert bf16_ok, (
-            f"Ampere+ GPU (sm_{capability[0]}{capability[1]}) on rank "
-            f"{local_rank} reports no bf16 support -- refusing to train."
-        )
+        if not bf16_ok:  # explicit raise: `assert` vanishes under python -O
+            raise RuntimeError(
+                f"Ampere+ GPU (sm_{capability[0]}{capability[1]}) on rank "
+                f"{local_rank} reports no bf16 support -- refusing to train."
+            )
         return torch.bfloat16
 
     if not bf16_ok:
         warnings.warn(
             f"[rank {local_rank}] bf16 unsupported (sm_{capability[0]}"
             f"{capability[1]}); falling back to fp16 + GradScaler.",
-            RuntimeWarning,
+            RuntimeWarning, stacklevel=2,
         )
         return torch.float16
     return torch.bfloat16
@@ -954,7 +979,25 @@ def run_self_test() -> None:
     opt.step()
     assert not torch.equal(before, model.embed.weight.detach()), "no update"
 
-    print("[self-test] OK: forward/backward/optimizer/ckpt/GQA/tying all pass",
+    # 5) Gradient clipping fallback (no dist -> local-norm path) must be sane.
+    model.zero_grad(set_to_none=True)
+    loss = model(input_ids, labels, grad_ckpt=True)
+    loss.backward()
+    total_norm = clip_gradients(model, max_norm=1.0)
+    assert math.isfinite(total_norm) and total_norm > 0.0, "grad clipping broken"
+    print(f"[self-test] grad norm before clipping: {total_norm:.4f}", flush=True)
+
+    # 6) Data stream: deterministic per (seed, rank), different across ranks.
+    def _first_batch(rank: int) -> torch.Tensor:
+        stream = SyntheticTokenStream(
+            vocab_size=64, batch_size=2, seq_len=8, seed=7, rank=rank, num_steps=1
+        )
+        return next(iter(stream))[0]
+
+    assert torch.equal(_first_batch(0), _first_batch(0)), "data stream is not deterministic"
+    assert not torch.equal(_first_batch(0), _first_batch(1)), "ranks see identical data"
+
+    print("[self-test] OK: forward/backward/optimizer/ckpt/GQA/tying/clip/data all pass",
           flush=True)
 
 
@@ -980,6 +1023,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--verify-sharding", action="store_true",
                         help="assert per-rank batches differ / grads are sharded")
     parser.add_argument("--lr", type=float, default=1e-4, help="learning rate")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                        help=f"global RNG / data seed (default: {DEFAULT_SEED})")
     parser.add_argument("--self-test", action="store_true",
                         help="CPU-only model smoke test (no torchrun needed)")
     return parser.parse_args(argv)
@@ -1008,8 +1053,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # Same seed on every rank => every rank builds the *identical* full model
     # and then keeps its own shard, so the global parameter is exactly the
     # deterministic init (per-rank data diversity comes from the dataset seed).
-    torch.manual_seed(DEFAULT_SEED)
-    torch.cuda.manual_seed_all(DEFAULT_SEED)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
 
     try:
         mp_dtype = startup_checks(local_rank, world_size)
@@ -1046,9 +1091,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         model.grad_checkpointing = bool(args.grad_ckpt)
 
         n_params = count_parameters(model)
-        assert 6.5e9 <= n_params <= 7.5e9, (
-            f"model param count {n_params / 1e9:.3f}B outside [6.5B, 7.5B]"
-        )
+        if not (6.5e9 <= n_params <= 7.5e9):
+            raise RuntimeError(
+                f"model param count {n_params / 1e9:.3f}B outside [6.5B, 7.5B]"
+            )
         if rank == 0:
             print(f"[model] params={n_params / 1e9:.3f}B "
                   f"(tied embeddings={model_args.tie_embeddings})", flush=True)
@@ -1057,7 +1103,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # can be starved/overloaded; we assert every rank agrees on the count.
         count_tensor = torch.tensor([n_params], device=device, dtype=torch.int64)
         dist.all_reduce(count_tensor, op=dist.ReduceOp.MAX)
-        assert int(count_tensor.item()) == n_params, "rank param counts disagree"
+        if int(count_tensor.item()) != n_params:
+            raise RuntimeError(
+                f"rank param counts disagree: local={n_params} "
+                f"max={int(count_tensor.item())}"
+            )
 
         # ----- device placement (invariant B: the ONLY model-level move) -----
         # FSDP2's own state-placement pass already put every shard on the mesh
@@ -1078,7 +1128,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         # ----- optimizer (built AFTER sharding + placement) -----------------
         params = [p for p in model.parameters() if p.requires_grad]
-        optimizer = build_optimizer(params, lr=args.lr, cpu_offload=args.cpu_offload)
+        optimizer = build_optimizer(
+            params, lr=args.lr, cpu_offload=args.cpu_offload, verbose=(rank == 0)
+        )
         if not LEGACY_FSDP1:
             verify_optimizer_sharding(
                 model, optimizer, world_size, device, verbose=(rank == 0)
@@ -1093,7 +1145,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 scaler = torch.cuda.amp.GradScaler()
             warnings.warn(
                 "fp16 fallback active: loss scaling via torch.amp.GradScaler.",
-                RuntimeWarning,
+                RuntimeWarning, stacklevel=2,
             )
 
         # ----- data ---------------------------------------------------------
@@ -1103,7 +1155,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             vocab_size=model_args.vocab_size,
             batch_size=batch_size,
             seq_len=seq_len,
-            seed=DEFAULT_SEED,
+            seed=args.seed,
             rank=rank,
             num_steps=total_steps,
         )
@@ -1175,7 +1227,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     warnings.warn(
                         f"fused AdamW.step() failed on DTensor params ({exc!r}); "
                         f"rebuilding the optimizer with fused=False.",
-                        RuntimeWarning,
+                        RuntimeWarning, stacklevel=2,
                     )
                     optimizer = torch.optim.AdamW(
                         params,
@@ -1221,35 +1273,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         dist.all_reduce(peak_local, op=dist.ReduceOp.MAX)
         peak_gb = float(peak_local.item())
+        vram_budget = (
+            VRAM_BUDGET_GB if args.cpu_offload else NO_OFFLOAD_VRAM_BUDGET_GB
+        )
         if rank == 0:
             print(
                 f"[done] steps={total_steps} last_loss={last_loss:.4f} "
                 f"last_grad_norm={last_grad_norm:.4f} "
                 f"last_tok/s={last_tokens_per_sec:.0f} "
                 f"peak_mem_max_across_ranks={peak_gb:.2f}GB "
+                f"vram_gate={vram_budget:.0f}GB "
                 f"skipped_fp16_steps={skipped_steps}",
                 flush=True,
             )
-        if args.dry_run and peak_gb >= VRAM_BUDGET_GB:
+        if args.dry_run and peak_gb >= vram_budget:
             raise RuntimeError(
                 f"VRAM budget exceeded: peak_mem={peak_gb:.2f} GB >= "
-                f"{VRAM_BUDGET_GB:.1f} GB (max across {world_size} ranks). "
-                f"Measured value is reported above."
+                f"{vram_budget:.1f} GB (max across {world_size} ranks, "
+                f"cpu_offload={args.cpu_offload}). Measured value is reported "
+                f"above."
             )
-        if not args.dry_run and peak_gb >= VRAM_BUDGET_GB:
+        if not args.dry_run and peak_gb >= vram_budget:
             warnings.warn(
-                f"peak_mem={peak_gb:.2f} GB exceeds the {VRAM_BUDGET_GB:.0f} GB "
-                f"budget target.",
-                RuntimeWarning,
+                f"peak_mem={peak_gb:.2f} GB exceeds the {vram_budget:.0f} GB "
+                f"budget target (cpu_offload={args.cpu_offload}).",
+                RuntimeWarning, stacklevel=2,
             )
         return 0
 
     finally:
         if dist.is_initialized():
-            try:
+            # A peer that already died makes the barrier raise; that is exactly
+            # the case this cleanup exists for, so suppress it.
+            with contextlib.suppress(Exception):
                 dist.barrier()
-            except Exception:  # pragma: no cover - peer already gone
-                pass
             dist.destroy_process_group()
 
 

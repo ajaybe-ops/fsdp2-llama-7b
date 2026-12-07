@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fsdp2-llama-7b"
+version = "0.1.0"
+description = "FSDP2 (ZeRO-3) training of a 6.6B Llama-style decoder on 4 GPUs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Ajay Krishna M." }]
+keywords = ["pytorch", "fsdp", "fsdp2", "zero3", "distributed-training", "llm"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = ["torch>=2.5"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+demo = ["matplotlib>=3.8", "numpy>=1.26"]
+
+[project.scripts]
+fsdp2-train = "fsdp_train:main"
+
+[project.urls]
+Homepage = "https://github.com/ajaybe-ops/fsdp2-llama-7b"
+Issues = "https://github.com/ajaybe-ops/fsdp2-llama-7b/issues"
+
+[tool.setuptools]
+py-modules = ["fsdp_train"]
+
+# --------------------------------------------------------------------------
+# tooling
+# --------------------------------------------------------------------------
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "C4", "SIM"]
+# Long lines are deliberate in the model definitions (aligned argument blocks).
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["SIM117"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["ignore::DeprecationWarning"]
