@@ -95,8 +95,8 @@ closed form (which counts the embedding once).
 
 `AdamW` allocates state with `torch.zeros_like(param)`. If `param` is a
 `Shard(0)` DTensor, the moments are shards too. Constructing the optimizer
-before sharding would allocate full-size fp32 `m` and `v` and add ~13 GB per
-rank on top of everything else.
+before sharding would allocate full-size fp32 `m` and `v` instead — 52.9 GB per
+rank rather than 13.2 GB.
 
 `verify_optimizer_sharding()` proves this at startup rather than trusting it:
 every optimizer parameter must be a `Shard(0)` DTensor and the local/global

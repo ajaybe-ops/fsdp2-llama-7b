@@ -108,7 +108,7 @@ jobs:
         run: python scripts/tiny_demo.py
 
       - name: Upload the curve
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: tiny-demo-assets
           path: assets/

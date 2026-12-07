@@ -234,8 +234,8 @@ one tensor twice.
 
 `AdamW(model.parameters())` allocates `exp_avg`/`exp_avg_sq` with
 `zeros_like(param)`. With DTensor params that produces 1/`world_size` moments
-per rank. Building the optimizer first would pin replicated fp32 state and add
-~40 GB/rank.
+per rank. Building the optimizer first would allocate full-size fp32 moments —
+**52.9 GB/rank** instead of 13.2 GB.
 </details>
 
 <details>
