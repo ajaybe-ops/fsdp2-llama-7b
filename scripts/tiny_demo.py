@@ -18,8 +18,8 @@ learn the unigram distribution and the curve would sit flat at ln(vocab) --
 which would look like a bug.  The counting task instead gives a curve that
 falls to ~0, which is the honest way to show the training loop works.
 
-Writes ``assets/loss_curve.svg`` and ``assets/tiny_demo.json``.  Runs in well
-under a minute on a laptop CPU, no GPU and no torchrun.
+Writes ``assets/loss_curve.svg`` and ``assets/tiny_demo.json``.  Runs in a few
+seconds on a laptop CPU, no GPU and no torchrun.
 """
 
 from __future__ import annotations
@@ -34,6 +34,9 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from plot_curve import plot  # noqa: E402
 
 import fsdp_train as T  # noqa: E402
 
@@ -65,70 +68,6 @@ def lr_at(step: int, steps: int, peak_lr: float, warmup: int) -> float:
     return peak_lr * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress)))
 
 
-def plot(losses, out_path: Path, peak_lr: float, params: int, seconds: float) -> bool:
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-    except ImportError:  # pragma: no cover - chart is optional
-        print("[demo] matplotlib not installed; skipping the SVG plot.")
-        return False
-
-    steps = list(range(1, len(losses) + 1))
-    ema, acc = [], None
-    for value in losses:
-        acc = value if acc is None else 0.85 * acc + 0.15 * value
-        ema.append(acc)
-
-    fig, ax = plt.subplots(figsize=(8.4, 4.6), dpi=110)
-    fig.patch.set_facecolor("white")
-
-    uniform = math.log(CONFIG.vocab_size)
-    ax.axhline(uniform, color="#94a3b8", lw=1.2, ls=":", zorder=1)
-    ax.annotate(
-        f"uniform baseline  ln({CONFIG.vocab_size}) = {uniform:.2f}",
-        xy=(steps[-1], uniform), xytext=(-6, 8), textcoords="offset points",
-        ha="right", va="bottom", fontsize=8.5, color="#64748b",
-    )
-
-    ax.plot(steps, losses, color="#c7d2fe", lw=1.4, zorder=2, label="train loss")
-    ax.plot(steps, ema, color="#4f46e5", lw=2.2, zorder=3, label="EMA (0.85)")
-
-    ax.scatter([steps[-1]], [losses[-1]], s=26, color="#4f46e5", zorder=4)
-    ax.annotate(
-        f"{losses[-1]:.4f}", xy=(steps[-1], losses[-1]), xytext=(-8, 12),
-        textcoords="offset points", ha="right", fontsize=9, color="#312e81",
-        fontweight="bold",
-    )
-
-    ax.set_xlabel("optimizer step", fontsize=9.5, color="#334155")
-    ax.set_ylabel("cross-entropy loss", fontsize=9.5, color="#334155")
-    ax.set_title(
-        "Tiny CPU demo — same model/loss code as the 6.6B run",
-        fontsize=11.5, color="#0f172a", loc="left", pad=12,
-    )
-    ax.text(
-        0.0, 1.015,
-        f"{params:,} params · {len(losses)} steps · lr {peak_lr:g} · "
-        f"{seconds:.1f}s on CPU · synthetic counting task",
-        transform=ax.transAxes, fontsize=8.5, color="#64748b", va="bottom",
-    )
-    ax.grid(axis="y", color="#e2e8f0", lw=0.9)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color("#cbd5e1")
-    ax.tick_params(colors="#64748b", labelsize=8.5)
-    ax.legend(frameon=False, fontsize=8.5, loc="upper right")
-
-    fig.tight_layout()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, format="svg", bbox_inches="tight")
-    plt.close(fig)
-    return True
-
-
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--steps", type=int, default=60)
@@ -136,8 +75,10 @@ def main(argv=None) -> int:
     parser.add_argument("--seq-len", type=int, default=64)
     parser.add_argument("--lr", type=float, default=3e-3)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--out-dir", type=Path,
-                        default=Path(__file__).resolve().parents[1] / "assets")
+    parser.add_argument(
+        "--out-dir", type=Path,
+        default=Path(__file__).resolve().parents[1] / "assets",
+    )
     args = parser.parse_args(argv)
 
     torch.manual_seed(args.seed)
@@ -157,7 +98,7 @@ def main(argv=None) -> int:
           f"batch={args.batch_size}x{args.seq_len} lr={args.lr:g} "
           f"torch={torch.__version__}", flush=True)
 
-    losses = []
+    losses: list[float] = []
     started = time.perf_counter()
     for step in range(args.steps):
         for group in optimizer.param_groups:
@@ -179,7 +120,10 @@ def main(argv=None) -> int:
     out_svg = args.out_dir / "loss_curve.svg"
     out_json = args.out_dir / "tiny_demo.json"
 
-    plotted = plot(losses, out_svg, args.lr, params, seconds)
+    plotted = plot(
+        losses, out_svg, args.lr, params, seconds,
+        vocab_size=CONFIG.vocab_size,
+    )
 
     metrics = {
         "params": params,
